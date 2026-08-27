@@ -1,0 +1,405 @@
+/*
+===========================================================
+  GRID SENTINEL — ADVANCED VERSION
+  ESP32 + ACS712 Current Sensor + IR Flame Sensor
+  + I2C LCD + WiFi Telegram Alert + Bluetooth + Buzzer
+
+  FEATURES:
+    1. Current monitoring using ACS712
+    2. Fire detection using IR Flame Sensor
+    3. Overcurrent detection with configurable threshold
+    4. Fault classification (Normal / Overcurrent / Fire / Combined)
+    5. Telegram Bot alerts over WiFi
+    6. Bluetooth mobile alert
+    7. Buzzer alert (rapid pulse for critical fault)
+    8. LCD display with fault type
+    9. Serial Monitor output
+
+===========================================================
+  CONNECTIONS
+===========================================================
+
+  ACS712 Current Sensor:
+    OUT  -> GPIO34
+    VCC  -> 3.3V
+    GND  -> GND
+    IP+  -> Battery/Line Positive
+    IP-  -> Transmission Line Positive
+
+  IR Flame Sensor:
+    VCC  -> 3.3V
+    GND  -> GND
+    D0   -> GPIO27
+
+  Buzzer:
+    +    -> GPIO26
+    -    -> GND
+
+  LCD I2C (16x2):
+    VCC  -> 5V
+    GND  -> GND
+    SDA  -> GPIO21
+    SCL  -> GPIO22
+
+  Bluetooth:
+    Use ESP32 built-in Bluetooth
+    Connect using "Serial Bluetooth Terminal" app
+    Device name: GRID_SENTINEL_ALERT
+
+===========================================================
+  TELEGRAM SETUP STEPS
+===========================================================
+  1. Open Telegram, search for @BotFather
+  2. Send /newbot and follow instructions
+  3. Copy the bot token into BOT_TOKEN below
+  4. Search for @userinfobot on Telegram
+  5. Send /start — it replies with your Chat ID
+  6. Copy that Chat ID into CHAT_ID below
+
+===========================================================
+  REQUIRED LIBRARIES (Arduino IDE -> Library Manager)
+===========================================================
+  - LiquidCrystal_I2C  (by Frank de Brabander)
+  - WiFi               (built into ESP32 board package)
+  - HTTPClient         (built into ESP32 board package)
+  - BluetoothSerial    (built into ESP32 board package)
+
+===========================================================
+*/
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "BluetoothSerial.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ===========================================================
+//  USER CONFIGURATION — FILL THESE IN BEFORE UPLOADING
+// ===========================================================
+
+const char*  WIFI_SSID                = "YOUR_WIFI_NAME";
+const char*  WIFI_PASSWORD            = "YOUR_WIFI_PASSWORD";
+const String BOT_TOKEN                = "YOUR_TELEGRAM_BOT_TOKEN";
+const String CHAT_ID                  = "YOUR_TELEGRAM_CHAT_ID";
+const float  OVERCURRENT_THRESHOLD_A  = 2.0;   // Amps — adjust to your line
+
+// ===========================================================
+//  TRANSMISSION LINE INFO
+// ===========================================================
+
+const String LINE_CODE = "TL-104";
+const String LOCATION  = "Forest Zone Pole-7";
+
+// ===========================================================
+//  PIN DEFINITIONS
+// ===========================================================
+
+#define CURRENT_SENSOR_PIN  34
+#define FLAME_SENSOR_PIN    27
+#define BUZZER_PIN          26
+
+// ===========================================================
+//  ACS712 SETTINGS
+//  Sensitivity: 0.185 V/A for 5A version
+//               0.100 V/A for 20A version
+//               0.066 V/A for 30A version
+// ===========================================================
+
+const float SENSITIVITY    = 0.185;
+const float OFFSET_VOLTAGE = 2.5;
+
+// ===========================================================
+//  OBJECTS
+// ===========================================================
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+BluetoothSerial   SerialBT;
+
+// ===========================================================
+//  FAULT TYPES
+// ===========================================================
+
+enum FaultType {
+  FAULT_NORMAL,
+  FAULT_OVERCURRENT,
+  FAULT_FIRE,
+  FAULT_COMBINED
+};
+
+// ===========================================================
+//  TELEGRAM RATE LIMITING
+// ===========================================================
+
+unsigned long lastTelegramSent       = 0;
+const unsigned long TELEGRAM_COOLDOWN_MS = 10000;  // 10 seconds
+
+// ===========================================================
+//  FUNCTION: SEND TELEGRAM MESSAGE
+// ===========================================================
+
+void sendTelegram(String message) {
+  unsigned long now = millis();
+  if (now - lastTelegramSent < TELEGRAM_COOLDOWN_MS) {
+    Serial.println("[Telegram] Cooldown active — skipping");
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[Telegram] WiFi not connected — skipping");
+    return;
+  }
+
+  lastTelegramSent = now;
+
+  HTTPClient http;
+  String url = "https://api.telegram.org/bot" + BOT_TOKEN + "/sendMessage";
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+
+  message.replace("\n", "\\n");
+  String body = "{\"chat_id\":\"" + CHAT_ID + "\","
+                "\"text\":\"" + message + "\","
+                "\"parse_mode\":\"Markdown\"}";
+
+  int httpCode = http.POST(body);
+
+  if (httpCode > 0) {
+    Serial.println("[Telegram] Sent OK — HTTP " + String(httpCode));
+  } else {
+    Serial.println("[Telegram] Failed — " + http.errorToString(httpCode));
+  }
+
+  http.end();
+}
+
+// ===========================================================
+//  FUNCTION: READ CURRENT
+// ===========================================================
+
+float readCurrent() {
+  int   adcRaw  = analogRead(CURRENT_SENSOR_PIN);
+  float voltage = (adcRaw * 3.3f) / 4095.0f;
+  float zeroRef = (OFFSET_VOLTAGE * 3.3f) / 5.0f;
+  float current = (voltage - zeroRef) / SENSITIVITY;
+  if (current > -0.05f && current < 0.05f) current = 0.0f;
+  return current;
+}
+
+// ===========================================================
+//  FUNCTION: CLASSIFY FAULT
+// ===========================================================
+
+FaultType classifyFault(float current, int flameState) {
+  bool isOvercurrent = (current > OVERCURRENT_THRESHOLD_A);
+  bool isFire        = (flameState == LOW);
+  if (isOvercurrent && isFire) return FAULT_COMBINED;
+  if (isFire)                  return FAULT_FIRE;
+  if (isOvercurrent)           return FAULT_OVERCURRENT;
+  return FAULT_NORMAL;
+}
+
+// ===========================================================
+//  FUNCTION: RAPID BUZZER PULSE
+// ===========================================================
+
+void buzzRapidPulse(int times) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH); delay(100);
+    digitalWrite(BUZZER_PIN, LOW);  delay(100);
+  }
+}
+
+// ===========================================================
+//  SETUP
+// ===========================================================
+
+void setup() {
+  Serial.begin(115200);
+
+  SerialBT.begin("GRID_SENTINEL_ALERT");
+
+  pinMode(FLAME_SENSOR_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Wire.begin(21, 22);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0); lcd.print("Grid Sentinel");
+  lcd.setCursor(0, 1); lcd.print("Starting...");
+  delay(1500);
+
+  // Connect to WiFi
+  Serial.print("[WiFi] Connecting to ");
+  Serial.println(WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  lcd.clear();
+  lcd.setCursor(0, 0); lcd.print("Connecting WiFi");
+
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    lcd.setCursor(attempts % 16, 1);
+    lcd.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[WiFi] Connected! IP: " + WiFi.localIP().toString());
+    lcd.clear();
+    lcd.setCursor(0, 0); lcd.print("WiFi Connected!");
+    lcd.setCursor(0, 1); lcd.print(WiFi.localIP().toString());
+    delay(2000);
+
+    sendTelegram(
+      "*GRID SENTINEL ONLINE*\n"
+      "Line: "      + LINE_CODE + "\n"
+      "Location: "  + LOCATION  + "\n"
+      "Threshold: " + String(OVERCURRENT_THRESHOLD_A, 2) + " A\n"
+      "Monitoring started."
+    );
+  } else {
+    Serial.println("\n[WiFi] FAILED — Telegram disabled. Running in BT-only mode.");
+    lcd.clear();
+    lcd.setCursor(0, 0); lcd.print("WiFi FAILED!");
+    lcd.setCursor(0, 1); lcd.print("BT only mode");
+    delay(2000);
+  }
+
+  lcd.clear();
+
+  Serial.println("=========================================");
+  Serial.println("  GRID SENTINEL ADVANCED — READY");
+  Serial.println("  Line     : " + LINE_CODE);
+  Serial.println("  Location : " + LOCATION);
+  Serial.println("  Threshold: " + String(OVERCURRENT_THRESHOLD_A, 2) + " A");
+  Serial.println("  Baud     : 115200");
+  Serial.println("=========================================");
+}
+
+// ===========================================================
+//  MAIN LOOP
+// ===========================================================
+
+void loop() {
+
+  // ---- Read sensors ----
+  float current    = readCurrent();
+  int   flameState = digitalRead(FLAME_SENSOR_PIN);
+
+  // ---- Classify ----
+  FaultType fault = classifyFault(current, flameState);
+
+  // ---- Serial output ----
+  Serial.println("-----------------------------------------");
+  Serial.println("Line      : " + LINE_CODE);
+  Serial.println("Location  : " + LOCATION);
+  Serial.print  ("Current   : "); Serial.print(current, 3);                 Serial.println(" A");
+  Serial.print  ("Threshold : "); Serial.print(OVERCURRENT_THRESHOLD_A, 2); Serial.println(" A");
+  Serial.println("Flame     : " + String(flameState == LOW ? "DETECTED" : "Clear"));
+
+  // ---- Handle fault ----
+  switch (fault) {
+
+    // ---- NORMAL ----
+    case FAULT_NORMAL:
+      digitalWrite(BUZZER_PIN, LOW);
+
+      lcd.clear();
+      lcd.setCursor(0, 0); lcd.print("I:" + String(current, 2) + "A");
+      lcd.setCursor(0, 1); lcd.print("System Normal");
+
+      Serial.println("STATUS    : NORMAL");
+
+      SerialBT.println("NORMAL | " + LINE_CODE + " | I=" + String(current, 2) + " A");
+      break;
+
+    // ---- OVERCURRENT ----
+    case FAULT_OVERCURRENT:
+      digitalWrite(BUZZER_PIN, HIGH);
+
+      lcd.clear();
+      lcd.setCursor(0, 0); lcd.print("I:" + String(current, 2) + "A !");
+      lcd.setCursor(0, 1); lcd.print("OVERCURRENT!");
+
+      Serial.println("STATUS    : OVERCURRENT FAULT");
+      Serial.println("ACTION    : Check for overload or short circuit");
+
+      SerialBT.println("ALERT! OVERCURRENT FAULT");
+      SerialBT.println("Line     : " + LINE_CODE);
+      SerialBT.println("Location : " + LOCATION);
+      SerialBT.println("Current  : " + String(current, 2) + " A");
+      SerialBT.println("Limit    : " + String(OVERCURRENT_THRESHOLD_A, 2) + " A");
+      SerialBT.println("Action   : Check for overload or short circuit");
+      SerialBT.println("-----------------------------------------");
+
+      sendTelegram(
+        "*FAULT: OVERCURRENT*\n"
+        "Line: "     + LINE_CODE + "\n"
+        "Location: " + LOCATION  + "\n"
+        "Current: "  + String(current, 2) + " A\n"
+        "Limit: "    + String(OVERCURRENT_THRESHOLD_A, 2) + " A\n"
+        "Action: Check for overload or short circuit."
+      );
+      break;
+
+    // ---- FIRE ----
+    case FAULT_FIRE:
+      digitalWrite(BUZZER_PIN, HIGH);
+
+      lcd.clear();
+      lcd.setCursor(0, 0); lcd.print("I:" + String(current, 2) + "A");
+      lcd.setCursor(0, 1); lcd.print("FIRE DETECTED!");
+
+      Serial.println("STATUS    : FIRE FAULT");
+      Serial.println("ACTION    : Immediate emergency response needed");
+
+      SerialBT.println("ALERT! FIRE DETECTED");
+      SerialBT.println("Line     : " + LINE_CODE);
+      SerialBT.println("Location : " + LOCATION);
+      SerialBT.println("Current  : " + String(current, 2) + " A");
+      SerialBT.println("Action   : Immediate emergency response!");
+      SerialBT.println("-----------------------------------------");
+
+      sendTelegram(
+        "*FAULT: FIRE DETECTED*\n"
+        "Line: "     + LINE_CODE + "\n"
+        "Location: " + LOCATION  + "\n"
+        "Current: "  + String(current, 2) + " A\n"
+        "Action: Immediate emergency response required!"
+      );
+      break;
+
+    // ---- COMBINED: OVERCURRENT + FIRE ----
+    case FAULT_COMBINED:
+      buzzRapidPulse(3);
+      digitalWrite(BUZZER_PIN, HIGH);
+
+      lcd.clear();
+      lcd.setCursor(0, 0); lcd.print("!! CRITICAL !!");
+      lcd.setCursor(0, 1); lcd.print("OC+FIRE " + String(current, 2) + "A");
+
+      Serial.println("STATUS    : CRITICAL — OVERCURRENT + FIRE");
+      Serial.println("ACTION    : EMERGENCY shutdown + fire response");
+
+      SerialBT.println("CRITICAL! OVERCURRENT + FIRE");
+      SerialBT.println("Line     : " + LINE_CODE);
+      SerialBT.println("Location : " + LOCATION);
+      SerialBT.println("Current  : " + String(current, 2) + " A");
+      SerialBT.println("Action   : EMERGENCY — shutdown & fire response NOW!");
+      SerialBT.println("-----------------------------------------");
+
+      sendTelegram(
+        "*CRITICAL: OVERCURRENT + FIRE*\n"
+        "Line: "     + LINE_CODE + "\n"
+        "Location: " + LOCATION  + "\n"
+        "Current: "  + String(current, 2) + " A\n"
+        "Limit: "    + String(OVERCURRENT_THRESHOLD_A, 2) + " A\n"
+        "Action: EMERGENCY — shut down line and dispatch fire response immediately!"
+      );
+      break;
+  }
+
+  delay(2000);
+}
